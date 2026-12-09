@@ -30,9 +30,15 @@ TEST(FormatDetection, ExtensionTar) {
 
 TEST(FormatDetection, ExtensionSingle) {
     EXPECT_EQ(detect_format_from_extension("file.gz"), Format::GZIP);
+    EXPECT_EQ(detect_format_from_extension("file.gzip"), Format::GZIP);
     EXPECT_EQ(detect_format_from_extension("file.bz2"), Format::BZIP2);
+    EXPECT_EQ(detect_format_from_extension("file.bz"), Format::BZIP2);
     EXPECT_EQ(detect_format_from_extension("file.xz"), Format::XZ);
     EXPECT_EQ(detect_format_from_extension("file.zst"), Format::ZSTD);
+    EXPECT_EQ(detect_format_from_extension("file.zstd"), Format::ZSTD);
+    EXPECT_EQ(detect_format_from_extension("FILE.TAR.ZSTD"), Format::TAR);
+    EXPECT_EQ(detect_format_from_extension("FILE.TBZ2"), Format::TAR);
+    EXPECT_EQ(detect_format_from_extension("FILE.TZST"), Format::TAR);
 }
 
 TEST(FormatDetection, Extension7zRar) {

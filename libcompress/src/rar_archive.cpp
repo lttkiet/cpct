@@ -65,6 +65,7 @@ public:
         std::string out = output_dir.empty() ? opts_.output_dir : output_dir;
         if (out.empty()) out = fs::current_path().string();
 
+        close();
         if (!open_handle())
             return Error::make(Error::IO_ERROR, "Cannot open RAR");
 
@@ -91,14 +92,11 @@ public:
                 const char* target = archive_entry_symlink(ae);
                 if (target) {
                     fs::path tgt(target);
-                    fs::path resolved = fpath.parent_path() / tgt;
-                    fs::path canonical = fs::weakly_canonical(resolved);
-                    fs::path base = fs::weakly_canonical(out);
-                    if (tgt.is_absolute() &&
-                        canonical.string().compare(0, base.string().size(), base.string()) != 0) {
-                        tgt = tgt.relative_path();
+                    if (safe_symlink_target(out, fpath, tgt)) {
+                        std::error_code ec;
+                        fs::remove(fpath, ec);
+                        fs::create_symlink(tgt.string(), fpath, ec);
                     }
-                    fs::remove(fpath); fs::create_symlink(tgt.string(), fpath);
                 }
                 archive_read_data_skip(handle_);
                 continue;
@@ -151,6 +149,7 @@ public:
     }
 
     Error extract_entry(const std::string& archive_path, const std::string& output_path) override {
+        close();
         if (!open_handle())
             return Error::make(Error::IO_ERROR, "Cannot open RAR");
 
@@ -184,6 +183,7 @@ public:
     }
 
     Result<std::vector<char>> read_entry(const std::string& archive_path) override {
+        close();
         if (!open_handle())
             return Result<std::vector<char>>{{}, Error::make(Error::IO_ERROR, "Cannot open RAR")};
 

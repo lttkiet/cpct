@@ -71,6 +71,7 @@ public:
 
         ZSTD_outBuffer output = {outbuf, sizeof(outbuf), 0};
         ZSTD_inBuffer input = {nullptr, 0, 0};
+        size_t last_ret = 0;
 
         while (true) {
             input.src = inbuf;
@@ -81,21 +82,24 @@ public:
 
             while (input.pos < input.size) {
                 output.pos = 0;
-                size_t ret = ZSTD_decompressStream(dctx, &output, &input);
-                if (ZSTD_isError(ret)) {
+                last_ret = ZSTD_decompressStream(dctx, &output, &input);
+                if (ZSTD_isError(last_ret)) {
                     ZSTD_freeDCtx(dctx);
                     fclose(fp);
                     return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE,
-                                                                      ZSTD_getErrorName(ret))};
+                                                                      ZSTD_getErrorName(last_ret))};
                 }
                 if (output.pos > 0)
                     data.insert(data.end(), outbuf, outbuf + output.pos);
-                if (ret == 0) break;
+                if (last_ret == 0) break;
             }
         }
 
         ZSTD_freeDCtx(dctx);
         fclose(fp);
+        if (last_ret != 0) {
+            return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, "Truncated ZSTD stream")};
+        }
         return Result<std::vector<char>>{data, Error::ok()};
     }
 
@@ -116,7 +120,8 @@ private:
         FILE* in = nullptr;
         if (fopen_s(&in, src.c_str(), "rb") != 0 || !in)
             return Error::make(Error::FILE_NOT_FOUND, src);
-        fs::create_directories(fs::path(dst).parent_path());
+        auto parent = fs::path(dst).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
         FILE* out = nullptr;
         if (fopen_s(&out, dst.c_str(), "wb") != 0 || !out) {
             fclose(in);
@@ -132,6 +137,7 @@ private:
         output.dst = outbuf;
         output.size = sizeof(outbuf);
 
+        size_t last_ret = 0;
         while (true) {
             input.src = inbuf;
             input.size = fread(inbuf, 1, sizeof(inbuf), in);
@@ -141,20 +147,27 @@ private:
 
             while (input.pos < input.size) {
                 output.pos = 0;
-                size_t ret = ZSTD_decompressStream(dctx, &output, &input);
-                if (ZSTD_isError(ret)) {
+                last_ret = ZSTD_decompressStream(dctx, &output, &input);
+                if (ZSTD_isError(last_ret)) {
                     ZSTD_freeDCtx(dctx);
                     fclose(in); fclose(out);
-                    return Error::make(Error::CORRUPTED_ARCHIVE, ZSTD_getErrorName(ret));
+                    std::error_code ec;
+                    fs::remove(dst, ec);
+                    return Error::make(Error::CORRUPTED_ARCHIVE, ZSTD_getErrorName(last_ret));
                 }
                 if (output.pos > 0)
                     fwrite(outbuf, 1, output.pos, out);
-                if (ret == 0) break;
+                if (last_ret == 0) break;
             }
         }
 
         ZSTD_freeDCtx(dctx);
         fclose(in); fclose(out);
+        if (last_ret != 0) {
+            std::error_code ec;
+            fs::remove(dst, ec);
+            return Error::make(Error::CORRUPTED_ARCHIVE, "Truncated ZSTD stream");
+        }
         return Error::ok();
     }
 
@@ -215,10 +228,14 @@ public:
 
     Error close() override {
         if (cctx_) {
-            output_.pos = 0;
-            size_t ret = ZSTD_endStream(cctx_, &output_);
-            if (output_.pos > 0)
-                fwrite(output_.dst, 1, output_.pos, fp_out_);
+            size_t remaining = 0;
+            do {
+                output_.pos = 0;
+                remaining = ZSTD_endStream(cctx_, &output_);
+                if (ZSTD_isError(remaining)) break;
+                if (output_.pos > 0)
+                    fwrite(output_.dst, 1, output_.pos, fp_out_);
+            } while (remaining > 0);
             ZSTD_freeCCtx(cctx_);
             cctx_ = nullptr;
         }

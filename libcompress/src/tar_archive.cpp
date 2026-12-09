@@ -68,9 +68,13 @@ public:
 
         std::vector<ArchiveEntry> result;
         struct archive_entry* ae = nullptr;
-        while (archive_read_next_header(handle_, &ae) == ARCHIVE_OK) {
+        int r = ARCHIVE_OK;
+        while ((r = archive_read_next_header(handle_, &ae)) == ARCHIVE_OK) {
             result.push_back(convert_entry(ae));
             archive_read_data_skip(handle_);
+        }
+        if (r != ARCHIVE_EOF) {
+            return Result<std::vector<ArchiveEntry>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, archive_error_string(handle_))};
         }
         return Result<std::vector<ArchiveEntry>>{result, Error::ok()};
     }
@@ -84,7 +88,8 @@ public:
             return Error::make(Error::IO_ERROR, "Cannot open TAR for extraction");
 
         struct archive_entry* ae = nullptr;
-        while (archive_read_next_header(handle_, &ae) == ARCHIVE_OK) {
+        int r = ARCHIVE_OK;
+        while ((r = archive_read_next_header(handle_, &ae)) == ARCHIVE_OK) {
             const char* name = archive_entry_pathname_utf8(ae);
             if (!name) name = archive_entry_pathname(ae);
             if (!name || !*name) continue;
@@ -102,28 +107,28 @@ public:
                 continue;
             }
 
-            fs::create_directories(fpath.parent_path());
+            if (!fpath.parent_path().empty()) {
+                fs::create_directories(fpath.parent_path());
+            }
 
             if (filetype == AE_IFLNK) {
                 const char* target = archive_entry_symlink(ae);
                 if (target) {
                     fs::path tgt(target);
-                    fs::path resolved = fpath.parent_path() / tgt;
-                    fs::path canonical = fs::weakly_canonical(resolved);
-                    fs::path base = fs::weakly_canonical(out);
-                    if (tgt.is_absolute() &&
-                        canonical.string().compare(0, base.string().size(), base.string()) != 0) {
-                        tgt = tgt.relative_path();
+                    if (safe_symlink_target(out, fpath, tgt)) {
+                        std::error_code ec;
+                        fs::remove(fpath, ec);
+                        fs::create_symlink(tgt.string(), fpath, ec);
                     }
-                    fs::remove(fpath);
-                    fs::create_symlink(tgt.string(), fpath);
                 }
                 archive_read_data_skip(handle_);
                 continue;
             }
 
-            if (opts_.overwrite == OverwriteMode::SKIP && fs::exists(fpath))
+            if (opts_.overwrite == OverwriteMode::SKIP && fs::exists(fpath)) {
+                archive_read_data_skip(handle_);
                 continue;
+            }
 
             FILE* fp = nullptr;
             if (fopen_s(&fp, fpath.string().c_str(), "wb") != 0 || !fp) {
@@ -134,7 +139,13 @@ public:
             char buf[BUFFER_SIZE];
             while (true) {
                 auto nread = archive_read_data(handle_, buf, sizeof(buf));
-                if (nread <= 0) break;
+                if (nread < 0) {
+                    fclose(fp);
+                    std::error_code ec;
+                    fs::remove(fpath, ec);
+                    return Error::make(Error::CORRUPTED_ARCHIVE, archive_error_string(handle_));
+                }
+                if (nread == 0) break;
                 fwrite(buf, 1, static_cast<size_t>(nread), fp);
             }
             fclose(fp);
@@ -152,6 +163,9 @@ public:
             }
         }
 
+        if (r != ARCHIVE_EOF) {
+            return Error::make(Error::CORRUPTED_ARCHIVE, archive_error_string(handle_));
+        }
         return Error::ok();
     }
 
@@ -348,7 +362,7 @@ public:
         if (!open_handle())
             return Error::make(Error::IO_ERROR, "Cannot open TAR for writing");
 
-        fs::path dir(disk_path);
+        fs::path dir = clean_dir_path(disk_path);
         if (!fs::is_directory(dir)) return add_file(disk_path, "");
 
         // Add directory entry
@@ -363,9 +377,11 @@ public:
         archive_write_header(handle_, entry);
         archive_entry_free(entry);
 
+        fs::path base_parent = dir.has_parent_path() ? dir.parent_path() : fs::path(".");
+
         // Recursive files
         for (auto& fe : fs::recursive_directory_iterator(dir)) {
-            std::string ap = fs::relative(fe.path(), dir.parent_path()).string();
+            std::string ap = fs::relative(fe.path(), base_parent).string();
             std::replace(ap.begin(), ap.end(), '\\', '/');
 
             if (fe.is_directory()) {
@@ -439,6 +455,10 @@ private:
         int filter = to_archive_filter(fmt);
         if (filter != ARCHIVE_FILTER_NONE) {
             archive_write_add_filter(handle_, filter);
+            if (opts_.compression_level >= 0) {
+                std::string lvl = std::to_string(std::clamp(opts_.compression_level, 0, 9));
+                archive_write_set_filter_option(handle_, nullptr, "compression-level", lvl.c_str());
+            }
         } else {
             archive_write_add_filter_none(handle_);
         }
@@ -457,21 +477,22 @@ private:
     }
 
     Format detect_tar_filter(const std::string& path) {
-        auto pos = path.rfind('.');
-        if (pos == std::string::npos) return Format::TAR;
-        std::string ext = path.substr(pos);
-        // Check compound extensions
-        if (pos >= 4) {
-            std::string ext4 = path.substr(pos - 4);
-            if (ext4 == ".tar.gz" || ext4 == ".tgz") return Format::GZIP;
-            if (ext4 == ".tar.bz" || ext4 == ".tbz") return Format::BZIP2;
-            if (ext4 == ".tar.xz" || ext4 == ".txz") return Format::XZ;
+        std::string lower;
+        lower.reserve(path.size());
+        for (char c : path) {
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         }
-        if (pos >= 5) {
-            std::string ext5 = path.substr(pos - 5);
-            if (ext5 == ".tar.bz2" || ext5 == ".tbz2") return Format::BZIP2;
-            if (ext5 == ".tar.zst") return Format::ZSTD;
-        }
+        auto ends_with = [&](const std::string& suffix) -> bool {
+            if (lower.size() < suffix.size()) return false;
+            return lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+
+        if (ends_with(".tar.gz") || ends_with(".tgz"))   return Format::GZIP;
+        if (ends_with(".tar.bz2") || ends_with(".tbz2")) return Format::BZIP2;
+        if (ends_with(".tar.bz") || ends_with(".tbz"))   return Format::BZIP2;
+        if (ends_with(".tar.xz") || ends_with(".txz"))   return Format::XZ;
+        if (ends_with(".tar.zst") || ends_with(".tar.zstd") || ends_with(".tzst"))
+            return Format::ZSTD;
         return Format::TAR;
     }
 

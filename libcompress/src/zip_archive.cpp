@@ -1,6 +1,7 @@
 #include "compress/types.h"
 #include "compress/archive_reader.h"
 #include "compress/archive_writer.h"
+#include "compress/detail/compat.h"
 
 #include <mz.h>
 #include <mz_strm.h>
@@ -92,17 +93,21 @@ public:
             std::string name = info->filename ? info->filename : "";
             if (name.empty()) return Error::ok();
 
-            std::string safe_name = name;
-            std::replace(safe_name.begin(), safe_name.end(), '\\', '/');
+            std::string safe_name = safe_entry_name(name.c_str());
+            if (safe_name.empty()) return Error::ok();
 
-            std::string full_path = (fs::path(out) / safe_name).string();
+            fs::path fpath;
+            if (!safe_extract_path(out, safe_name, fpath)) return Error::ok();
+            std::string full_path = fpath.string();
 
             if (mz_zip_reader_entry_is_dir(handle_) == MZ_OK) {
                 fs::create_directories(fs::path(full_path));
                 return Error::ok();
             }
 
-            fs::create_directories(fs::path(full_path).parent_path());
+            if (!fpath.parent_path().empty()) {
+                fs::create_directories(fpath.parent_path());
+            }
 
             if (opts_.overwrite == OverwriteMode::SKIP && fs::exists(fs::path(full_path))) {
                 return Error::ok();
@@ -171,12 +176,19 @@ public:
 
         std::vector<char> data;
         char buf[BUFFER_SIZE];
+        int32_t read = 0;
         while (true) {
-            int32_t read = mz_zip_reader_entry_read(handle_, buf, sizeof(buf));
+            read = mz_zip_reader_entry_read(handle_, buf, sizeof(buf));
             if (read <= 0) break;
             data.insert(data.end(), buf, buf + read);
         }
-        mz_zip_reader_entry_close(handle_);
+        int32_t close_err = mz_zip_reader_entry_close(handle_);
+        if (read < 0) {
+            return Result<std::vector<char>>{{}, Error::make(Error::WRONG_PASSWORD, "Failed to read entry (wrong password or corrupted data)")};
+        }
+        if (close_err != MZ_OK) {
+            return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, "CRC or archive error")};
+        }
         return Result<std::vector<char>>{data, Error::ok()};
     }
 
@@ -271,7 +283,7 @@ public:
     Error add_directory(const std::string& disk_path) override {
         if (!open_handle()) return Error::make(Error::IO_ERROR, "Cannot open ZIP for writing");
 
-        fs::path dir(disk_path);
+        fs::path dir = clean_dir_path(disk_path);
         if (!fs::is_directory(dir)) return add_file(disk_path, "");
 
         std::string name = dir.filename().string() + "/";
@@ -290,8 +302,9 @@ public:
             mz_zip_writer_entry_close(handle_);
         }
 
+        fs::path base_parent = dir.has_parent_path() ? dir.parent_path() : fs::path(".");
         for (auto& entry : fs::recursive_directory_iterator(dir)) {
-            std::string ap = fs::relative(entry.path(), dir.parent_path()).string();
+            std::string ap = fs::relative(entry.path(), base_parent).string();
             std::replace(ap.begin(), ap.end(), '\\', '/');
 
             if (entry.is_directory()) {
@@ -340,11 +353,15 @@ public:
     }
 
     Error close() override {
+        int32_t err = MZ_OK;
         if (handle_) {
-            mz_zip_writer_close(handle_);
+            err = mz_zip_writer_close(handle_);
             mz_zip_writer_delete(&handle_);
         }
         opened_ = false;
+        if (err != MZ_OK) {
+            return Error::make(Error::IO_ERROR, "Failed to finalize ZIP archive");
+        }
         return Error::ok();
     }
 
@@ -361,7 +378,8 @@ private:
 
         if (!opts_.password.empty()) {
             mz_zip_writer_set_password(handle_, opts_.password.c_str());
-            mz_zip_writer_set_aes(handle_, 1);
+            uint8_t use_aes = (opts_.encryption == EncryptionMethod::ZIP_CRYPTO) ? 0 : 1;
+            mz_zip_writer_set_aes(handle_, use_aes);
         }
 
         if (opts_.compression_level >= 0) {

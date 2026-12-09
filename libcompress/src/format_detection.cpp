@@ -59,29 +59,14 @@ Format detect_format_from_extension(const std::string& path) {
     if (ends_with(".tar.xz") || ends_with(".txz")) return Format::TAR;
     if (ends_with(".tar.zst") || ends_with(".tzst")) return Format::TAR;
     if (ends_with(".tar.zstd")) return Format::TAR;
-    if (path.size() >= 4) {
-        std::string last4 = lower_ascii(path.substr(path.size() - 4));
-        if (last4 == ".zip"    ) return Format::ZIP;
-        if (last4 == ".7z"     ) return Format::SEVEN_ZIP;
-        if (last4 == ".rar"    ) return Format::RAR;
-        if (last4 == ".tar"    ) return Format::TAR;
-        if (last4 == ".bz2"    ) return Format::BZIP2;
-        if (last4 == ".xz"     ) return Format::XZ;
-        if (last4 == ".zst"    ) return Format::ZSTD;
-        if (last4 == ".zstd"   ) return Format::ZSTD;
-        if (last4 == ".gz"     ) return Format::GZIP;
-        if (last4 == ".gzip"   ) return Format::GZIP;
-    }
-    if (path.size() >= 3) {
-        std::string last3 = lower_ascii(path.substr(path.size() - 3));
-        if (last3 == ".gz"     ) return Format::GZIP;
-        if (last3 == ".bz"     ) return Format::BZIP2;
-        if (last3 == ".xz"     ) return Format::XZ;
-        if (last3 == ".7z"     ) return Format::SEVEN_ZIP;
-        if (last3 == ".tgz"    ) return Format::TAR;
-        if (last3 == ".tbz"    ) return Format::TAR;
-        if (last3 == ".txz"    ) return Format::TAR;
-    }
+    if (ends_with(".zip")) return Format::ZIP;
+    if (ends_with(".7z")) return Format::SEVEN_ZIP;
+    if (ends_with(".rar")) return Format::RAR;
+    if (ends_with(".tar")) return Format::TAR;
+    if (ends_with(".bz2") || ends_with(".bz")) return Format::BZIP2;
+    if (ends_with(".xz")) return Format::XZ;
+    if (ends_with(".zst") || ends_with(".zstd")) return Format::ZSTD;
+    if (ends_with(".gz") || ends_with(".gzip")) return Format::GZIP;
 
     return Format::AUTO;
 }

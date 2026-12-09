@@ -178,6 +178,7 @@ int cmd_test(const std::string& archive, compress::ArchiveOptions& opts) {
 
     bool ok = true;
     for (auto& e : *entries_result) {
+        if (e.is_directory) continue;
         auto data = reader->read_entry(e.path);
         if (!data) {
             fmt::print(stderr, "  FAIL: {} ({})\n", e.path, data.error.message);
@@ -226,7 +227,13 @@ int main(int argc, char* argv[]) {
     cli.parse_positional({"command", "archive", "files"});
     // clang-format on
 
-    auto args = cli.parse(argc, argv);
+    cxxopts::ParseResult args;
+    try {
+        args = cli.parse(argc, argv);
+    } catch (const cxxopts::exceptions::exception& e) {
+        fmt::print(stderr, "error: {}\n", e.what());
+        return 1;
+    }
 
     if (args.count("help") || argc == 1) {
         fmt::print("{}\n", cli.help());
@@ -293,7 +300,10 @@ int main(int argc, char* argv[]) {
         if (m == "AES_128") opts.encryption = compress::EncryptionMethod::AES_128;
         else if (m == "AES_256") opts.encryption = compress::EncryptionMethod::AES_256;
         else if (m == "ZIP_CRYPTO" || m == "ZIPCRYPTO") opts.encryption = compress::EncryptionMethod::ZIP_CRYPTO;
-        else fmt::print(stderr, "warning: unknown encryption method '{}', using AES-256\n", m);
+        else {
+            fmt::print(stderr, "warning: unknown encryption method '{}', using AES-256\n", m);
+            opts.encryption = compress::EncryptionMethod::AES_256;
+        }
     }
 
     if (args.count("volume-size")) {

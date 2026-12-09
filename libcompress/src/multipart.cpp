@@ -19,28 +19,27 @@ namespace detail {
 // -----------------------------------------------------------------------
 uint64_t parse_size_suffix(const std::string& s) {
     if (s.empty()) return 0;
-    std::string num;
-    char suffix = 0;
-    for (auto it = s.rbegin(); it != s.rend(); ++it) {
-        if (std::isalpha(static_cast<unsigned char>(*it))) {
-            if (suffix == 0) { suffix = static_cast<char>(std::toupper(static_cast<unsigned char>(*it))); }
-        } else break;
+
+    size_t pos = 0;
+    while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+        ++pos;
     }
-    size_t end = s.find_first_not_of("0123456789");
-    if (end == std::string::npos) end = s.size();
-    // walk backward from end to skip suffix chars
-    while (end > 0 && std::isalpha(static_cast<unsigned char>(s[end-1]))) --end;
-    num = s.substr(0, end);
+    if (pos == 0) return 0;
+
+    std::string num = s.substr(0, pos);
+    std::string unit = s.substr(pos);
+    for (char& c : unit) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
 
     uint64_t val = 0;
     try { val = std::stoull(num); } catch (...) { return 0; }
 
-    switch (suffix) {
-        case 'K': return val * 1024ULL;
-        case 'M': return val * 1024ULL * 1024ULL;
-        case 'G': return val * 1024ULL * 1024ULL * 1024ULL;
-        default:  return val; // bytes
-    }
+    if (unit.empty() || unit == "B") return val;
+    if (unit == "K" || unit == "KB" || unit == "KIB") return val * 1024ULL;
+    if (unit == "M" || unit == "MB" || unit == "MIB") return val * 1024ULL * 1024ULL;
+    if (unit == "G" || unit == "GB" || unit == "GIB") return val * 1024ULL * 1024ULL * 1024ULL;
+    return 0;
 }
 
 } // namespace detail
@@ -83,6 +82,15 @@ PartInfo parse_part_name(const std::string& path) {
         info.base = m[1].str();
         info.number = std::stoi(m[2].str());
         info.extension = ".zip";  // original format
+        info.valid = true;
+        return info;
+    }
+
+    // ZIP primary file in a split set: archive.zip (paired with .z01, .z02, ...)
+    if (std::regex_match(path, m, std::regex(R"((.+)\.zip$)", std::regex::icase))) {
+        info.base = m[1].str();
+        info.number = 999;
+        info.extension = ".zip";
         info.valid = true;
         return info;
     }
@@ -140,9 +148,13 @@ std::vector<std::string> find_multipart_parts(const std::string& primary_path) {
     // For 7z: .7z.001, .7z.002, ...
 
     if (info.extension == ".zip") {
-        // ZIP split: primary is .zip, find .z01, .z02, ...
-        parts[999] = primary_path;  // last part
-        for (int i = 0; i <= 99; ++i) {
+        // ZIP split: .z01, .z02, ..., .zip (last part)
+        std::string zip_main = info.base + ".zip";
+        {
+            std::ifstream f(zip_main, std::ios::binary);
+            if (f) parts[999] = zip_main;
+        }
+        for (int i = 1; i <= 99; ++i) {
             char buf[16];
             std::snprintf(buf, sizeof(buf), ".z%02d", i);
             std::string part_path = info.base + buf;
@@ -152,6 +164,7 @@ std::vector<std::string> find_multipart_parts(const std::string& primary_path) {
                 f.close();
             }
         }
+        if (parts.empty()) parts[info.number] = primary_path;
     } else if (primary_path.find(".part") != std::string::npos) {
         // RAR-style: primary is .partN.ext, find all others
         parts[info.number] = primary_path;

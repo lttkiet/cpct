@@ -75,8 +75,12 @@ public:
             int nread = BZ2_bzRead(&bzerr_, bzf, buf, sizeof(buf));
             if (nread > 0) data.insert(data.end(), buf, buf + nread);
         }
+        int final_err = bzerr_;
         BZ2_bzReadClose(&bzerr_, bzf);
         fclose(fp);
+        if (final_err != BZ_STREAM_END) {
+            return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted BZIP2 stream")};
+        }
         return Result<std::vector<char>>{data, Error::ok()};
     }
 
@@ -98,7 +102,8 @@ private:
         if (fopen_s(&in, src.c_str(), "rb") != 0 || !in)
             return Error::make(Error::FILE_NOT_FOUND, src);
 
-        fs::create_directories(fs::path(dst).parent_path());
+        auto parent = fs::path(dst).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
         FILE* out = nullptr;
         if (fopen_s(&out, dst.c_str(), "wb") != 0 || !out) {
             fclose(in);
@@ -117,8 +122,14 @@ private:
             int nread = BZ2_bzRead(&bzerr, bzf, buf, sizeof(buf));
             if (nread > 0) fwrite(buf, 1, static_cast<size_t>(nread), out);
         }
+        int final_err = bzerr;
         BZ2_bzReadClose(&bzerr, bzf);
         fclose(in); fclose(out);
+        if (final_err != BZ_STREAM_END) {
+            std::error_code ec;
+            fs::remove(dst, ec);
+            return Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted BZIP2 stream");
+        }
         return Error::ok();
     }
 

@@ -73,13 +73,13 @@ public:
         char outbuf[BUFFER_SIZE];
 
         lzma_action action = LZMA_RUN;
+        lzma_ret ret = LZMA_OK;
         while (true) {
             size_t nread = fread(inbuf, 1, sizeof(inbuf), fp);
             if (nread < sizeof(inbuf)) action = LZMA_FINISH;
             strm.next_in = reinterpret_cast<const uint8_t*>(inbuf);
             strm.avail_in = nread;
 
-            lzma_ret ret;
             do {
                 strm.next_out = reinterpret_cast<uint8_t*>(outbuf);
                 strm.avail_out = sizeof(outbuf);
@@ -95,6 +95,9 @@ public:
 
         lzma_end(&strm);
         fclose(fp);
+        if (ret != LZMA_STREAM_END) {
+            return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted or truncated XZ stream")};
+        }
         return Result<std::vector<char>>{data, Error::ok()};
     }
 
@@ -115,7 +118,8 @@ private:
         FILE* in = nullptr;
         if (fopen_s(&in, src.c_str(), "rb") != 0 || !in)
             return Error::make(Error::FILE_NOT_FOUND, src);
-        fs::create_directories(fs::path(dst).parent_path());
+        auto parent = fs::path(dst).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
         FILE* out = nullptr;
         if (fopen_s(&out, dst.c_str(), "wb") != 0 || !out) {
             fclose(in);
@@ -154,9 +158,12 @@ private:
 
         lzma_end(&strm);
         fclose(in); fclose(out);
-        return ret == LZMA_OK || ret == LZMA_STREAM_END
-            ? Error::ok()
-            : Error::make(Error::CORRUPTED_ARCHIVE);
+        if (ret != LZMA_STREAM_END) {
+            std::error_code ec;
+            fs::remove(dst, ec);
+            return Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted or truncated XZ stream");
+        }
+        return Error::ok();
     }
 
     std::string path_;
@@ -178,14 +185,14 @@ public:
         if (fopen_s(&fp, disk_path.c_str(), "rb") != 0 || !fp)
             return Error::make(Error::FILE_NOT_FOUND, disk_path);
 
-        std::vector<char> file_data;
         char fbuf[BUFFER_SIZE];
         size_t nread = 0;
-        while ((nread = fread(fbuf, 1, sizeof(fbuf), fp)) > 0)
-            file_data.insert(file_data.end(), fbuf, fbuf + nread);
+        while ((nread = fread(fbuf, 1, sizeof(fbuf), fp)) > 0) {
+            Error err = add_from_memory(archive_path, fbuf, nread);
+            if (err) { fclose(fp); return err; }
+        }
         fclose(fp);
-
-        return add_from_memory(archive_path, file_data.data(), file_data.size());
+        return init_writer() ? Error::ok() : Error::make(Error::IO_ERROR, "Cannot create XZ");
     }
 
     Error add_directory(const std::string& disk_path) override {
@@ -193,26 +200,26 @@ public:
     }
 
     Error add_from_memory(const std::string& archive_path, const void* data, size_t size) override {
+        (void)archive_path;
         if (!init_writer()) return Error::make(Error::IO_ERROR, "Cannot create XZ");
+        if (size == 0) return Error::ok();
 
-        lzma_action action = (size == 0) ? LZMA_FINISH : LZMA_RUN;
         strm_.next_in = static_cast<const uint8_t*>(data);
         strm_.avail_in = size;
 
         uint8_t outbuf[BUFFER_SIZE];
-        lzma_ret ret;
+        lzma_ret ret = LZMA_OK;
 
-        do {
+        while (strm_.avail_in > 0) {
             strm_.next_out = outbuf;
             strm_.avail_out = sizeof(outbuf);
-            ret = lzma_code(&strm_, action);
+            ret = lzma_code(&strm_, LZMA_RUN);
             size_t written = sizeof(outbuf) - strm_.avail_out;
             if (written > 0)
                 fwrite(outbuf, 1, written, fp_);
-        } while (strm_.avail_out == 0);
-
-        if (ret != LZMA_OK && ret != LZMA_STREAM_END)
-            return Error::make(Error::IO_ERROR, "XZ compression error");
+            if (ret != LZMA_OK)
+                return Error::make(Error::IO_ERROR, "XZ compression error");
+        }
         return Error::ok();
     }
 

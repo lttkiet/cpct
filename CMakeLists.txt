@@ -23,28 +23,7 @@ find_package(LibLZMA REQUIRED)
 find_package(fmt REQUIRED)
 find_package(cxxopts REQUIRED)
 
-# lzma-sdk  — C SDK for LZMA2 + AES
-find_path(LZMA_SDK_INCLUDE_DIR
-  NAMES "LzmaEnc.h"
-  PATH_SUFFIXES "lzma-sdk" "lzma"
-)
-
-find_library(LZMA_SDK_LIBRARY
-  NAMES lzma-sdk liblzma-sdk LZMA-SDK
-  PATH_SUFFIXES lzma-sdk
-)
-
-if(LZMA_SDK_INCLUDE_DIR AND LZMA_SDK_LIBRARY)
-  set(LZMA_SDK_AVAILABLE TRUE)
-  message(STATUS "Found lzma-sdk: ${LZMA_SDK_INCLUDE_DIR}")
-elseif(LZMA_SDK_INCLUDE_DIR)
-  # Header found but no library — 7z writer will be stubbed
-  message(WARNING "lzma-sdk headers found but no library; 7z writer not available")
-  set(LZMA_SDK_AVAILABLE FALSE)
-else()
-  message(WARNING "lzma-sdk not found; 7z backend will be stubbed")
-  set(LZMA_SDK_AVAILABLE FALSE)
-endif()
+# 7z backend uses LibArchive::LibArchive (required above)
 
 # ----------------------------------------------------------------------
 # Library  — libcompress
@@ -80,12 +59,6 @@ target_link_libraries(libcompress
     LibLZMA::LibLZMA
     fmt::fmt
 )
-
-if(LZMA_SDK_AVAILABLE)
-  target_compile_definitions(libcompress PRIVATE COMPRESS_HAVE_LZMA_SDK)
-  target_link_libraries(libcompress PRIVATE ${LZMA_SDK_LIBRARY})
-  target_include_directories(libcompress PRIVATE ${LZMA_SDK_INCLUDE_DIR})
-endif()
 
 # ----------------------------------------------------------------------
 # CLI

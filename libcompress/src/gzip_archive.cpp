@@ -97,12 +97,19 @@ public:
         }
 
         char buf[BUFFER_SIZE];
+        int read = 0;
         while (true) {
-            int read = gzread(gf, buf, sizeof(buf));
+            read = gzread(gf, buf, sizeof(buf));
             if (read <= 0) break;
             data.insert(data.end(), buf, buf + read);
         }
-        gzclose(gf);
+        bool is_direct = (gzdirect(gf) != 0);
+        int errnum = Z_OK;
+        if (read < 0) gzerror(gf, &errnum);
+        int close_err = gzclose(gf);
+        if (is_direct || read < 0 || (close_err != Z_OK && close_err != Z_STREAM_END)) {
+            return Result<std::vector<char>>{{}, Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted GZIP stream")};
+        }
         return Result<std::vector<char>>{data, Error::ok()};
     }
 
@@ -123,7 +130,8 @@ private:
         gzFile gf = gzopen(src.c_str(), "rb");
         if (!gf) return Error::make(Error::FILE_NOT_FOUND, src);
 
-        fs::create_directories(fs::path(dst).parent_path());
+        auto parent = fs::path(dst).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
 
         FILE* fp = nullptr;
         if (fopen_s(&fp, dst.c_str(), "wb") != 0 || !fp) {
@@ -132,13 +140,20 @@ private:
         }
 
         char buf[BUFFER_SIZE];
+        int read = 0;
         while (true) {
-            int read = gzread(gf, buf, sizeof(buf));
+            read = gzread(gf, buf, sizeof(buf));
             if (read <= 0) break;
             fwrite(buf, 1, static_cast<size_t>(read), fp);
         }
         fclose(fp);
-        gzclose(gf);
+        bool is_direct = (gzdirect(gf) != 0);
+        int close_err = gzclose(gf);
+        if (is_direct || read < 0 || (close_err != Z_OK && close_err != Z_STREAM_END)) {
+            std::error_code ec;
+            fs::remove(dst, ec);
+            return Error::make(Error::CORRUPTED_ARCHIVE, "Corrupted GZIP stream");
+        }
         return Error::ok();
     }
 
@@ -188,7 +203,10 @@ public:
     }
 
     Error add_directory(const std::string& disk_path) override {
-        return add_file(disk_path, ""); // GZIP compresses directory as a single file
+        if (fs::is_directory(disk_path)) {
+            return Error::make(Error::INVALID_ARGUMENT, "GZIP is a single-file format and cannot archive a directory");
+        }
+        return add_file(disk_path, "");
     }
 
     Error add_from_memory(const std::string& archive_path, const void* data, size_t size) override {

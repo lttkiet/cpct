@@ -1105,3 +1105,162 @@ TEST_F(AdvancedTest, RarReadNonExistent) {
         r->close();
     }
 }
+
+// ====================================================================
+// Edge-case regression tests
+// ====================================================================
+TEST_F(AdvancedTest, TarFilterMagicBytes) {
+    struct Case { std::string ext; Format expected_magic; };
+    std::vector<Case> cases = {
+        {".tgz",     Format::GZIP},
+        {".tar.gz",  Format::GZIP},
+        {".tar.bz2", Format::BZIP2},
+        {".tbz",     Format::BZIP2},
+        {".tar.xz",  Format::XZ},
+        {".txz",     Format::XZ},
+        {".tar.zst", Format::ZSTD},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        std::string arc = tmp_dir_ + "/filter_" + std::to_string(i) + cases[i].ext;
+        auto w = create_writer(arc);
+        ASSERT_NE(w, nullptr) << cases[i].ext;
+        EXPECT_FALSE(w->add_file(hello_)) << cases[i].ext;
+        EXPECT_FALSE(w->close()) << cases[i].ext;
+        EXPECT_EQ(detect_format(arc), cases[i].expected_magic) << cases[i].ext;
+    }
+}
+
+TEST_F(AdvancedTest, ZipPathTraversalBlocked) {
+    std::string arc = tmp_dir_ + "/traversal.zip";
+    auto w = create_writer(arc);
+    ASSERT_NE(w, nullptr);
+    const char* evil = "pwned";
+    w->add_from_memory("../../evil.txt", evil, 5);
+    w->add_from_memory("../out_evil/pwn.txt", evil, 5);
+    w->add_from_memory("/tmp/cpct_abs_evil.txt", evil, 5);
+    w->add_from_memory("safe.txt", "ok", 2);
+    w->close();
+
+    std::string out = tmp_dir_ + "/out";
+    fs::create_directories(out);
+
+    auto r = create_reader(arc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_FALSE(r->extract(out));
+    r->close();
+
+    EXPECT_TRUE(fs::exists(out + "/safe.txt"));
+    EXPECT_FALSE(fs::exists(tmp_dir_ + "/evil.txt"));
+    EXPECT_FALSE(fs::exists(tmp_dir_ + "/out_evil/pwn.txt"));
+    EXPECT_FALSE(fs::exists("/tmp/cpct_abs_evil.txt"));
+}
+
+TEST_F(AdvancedTest, TarPathTraversalBlocked) {
+    std::string arc = tmp_dir_ + "/traversal.tar";
+    auto w = create_writer(arc);
+    ASSERT_NE(w, nullptr);
+    const char* evil = "pwned";
+    w->add_from_memory("../../evil.txt", evil, 5);
+    w->add_from_memory("../out_evil/pwn.txt", evil, 5);
+    w->add_from_memory("safe.txt", "ok", 2);
+    w->close();
+
+    std::string out = tmp_dir_ + "/out";
+    fs::create_directories(out);
+
+    auto r = create_reader(arc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_FALSE(r->extract(out));
+    r->close();
+
+    EXPECT_TRUE(fs::exists(out + "/safe.txt"));
+    EXPECT_FALSE(fs::exists(tmp_dir_ + "/evil.txt"));
+    EXPECT_FALSE(fs::exists(tmp_dir_ + "/out_evil/pwn.txt"));
+}
+
+TEST_F(AdvancedTest, CorruptedStreamsReturnError) {
+    std::vector<std::string> exts = {".gz", ".bz2", ".xz", ".zst"};
+    for (const auto& ext : exts) {
+        std::string arc = tmp_dir_ + "/bad" + ext;
+        {
+            std::ofstream out(arc, std::ios::binary);
+            out << "not-a-valid-compressed-stream";
+        }
+        auto r = create_reader(arc);
+        ASSERT_NE(r, nullptr) << ext;
+        auto data = r->read_entry("bad");
+        EXPECT_FALSE(data.ok()) << "Expected read_entry failure for corrupted " << ext;
+        Error err = r->extract(tmp_dir_ + "/bad_out");
+        EXPECT_TRUE(static_cast<bool>(err)) << "Expected extract failure for corrupted " << ext;
+        r->close();
+    }
+}
+
+TEST_F(AdvancedTest, AddDirectoryTrailingSlash) {
+    for (const std::string& ext : {".zip", ".tar"}) {
+        std::string arc = tmp_dir_ + "/slash" + ext;
+        auto w = create_writer(arc);
+        ASSERT_NE(w, nullptr);
+        EXPECT_FALSE(w->add_directory(tree_dir_ + "/"));
+        EXPECT_FALSE(w->close());
+
+        auto r = create_reader(arc);
+        ASSERT_NE(r, nullptr);
+        auto entries = r->entries();
+        ASSERT_TRUE(entries.ok());
+        bool found_root_slash = false;
+        bool found_tree_file = false;
+        for (const auto& e : *entries) {
+            if (e.path == "/") found_root_slash = true;
+            if (e.path.find("tree/root.txt") != std::string::npos) found_tree_file = true;
+        }
+        EXPECT_FALSE(found_root_slash) << ext;
+        EXPECT_TRUE(found_tree_file) << ext;
+        r->close();
+    }
+}
+
+TEST_F(AdvancedTest, GzipAddDirectoryRejected) {
+    std::string arc = tmp_dir_ + "/dir.gz";
+    auto w = create_writer(arc);
+    ASSERT_NE(w, nullptr);
+    Error err = w->add_directory(tree_dir_);
+    EXPECT_EQ(err.code, Error::INVALID_ARGUMENT);
+    w->close();
+}
+
+TEST_F(AdvancedTest, ZipCryptoEncryptionRoundtrip) {
+    std::string arc = tmp_dir_ + "/zipcrypto.zip";
+    ArchiveOptions w_opts;
+    w_opts.password = "legacy123";
+    w_opts.encryption = EncryptionMethod::ZIP_CRYPTO;
+
+    auto w = create_writer(arc, w_opts);
+    ASSERT_NE(w, nullptr);
+    EXPECT_FALSE(w->add_file(hello_));
+    EXPECT_FALSE(w->close());
+
+    ArchiveOptions r_opts;
+    r_opts.password = "legacy123";
+    auto r = create_reader(arc, r_opts);
+    ASSERT_NE(r, nullptr);
+    auto data = r->read_entry("hello.txt");
+    ASSERT_TRUE(data.ok()) << data.error.message;
+    EXPECT_EQ(std::string(data->data(), data->size()), "Hello, world!\n");
+    r->close();
+}
+
+TEST_F(AdvancedTest, XzEmptyMemoryRoundtrip) {
+    std::string arc = tmp_dir_ + "/empty_mem.xz";
+    auto w = create_writer(arc);
+    ASSERT_NE(w, nullptr);
+    EXPECT_FALSE(w->add_from_memory("empty", "", 0));
+    EXPECT_FALSE(w->close());
+
+    auto r = create_reader(arc);
+    ASSERT_NE(r, nullptr);
+    auto data = r->read_entry("empty");
+    ASSERT_TRUE(data.ok()) << data.error.message;
+    EXPECT_TRUE(data->empty());
+    r->close();
+}
